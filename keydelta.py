@@ -22,6 +22,7 @@ price the plan against the delete-all it replaces.
     python keydelta.py source.csv target.csv --key CITY --key SEG_NO --ignore EDITED_ON
     python keydelta.py source.csv target.csv --key SEG_ID --tolerance 0.01
     python keydelta.py source.csv target.csv --key SEG_ID --scale LEN_FT=2
+    python keydelta.py source.csv target.csv --key GLOBALID --guids
     python keydelta.py source.csv target.csv --key SEG_ID --out plan.json --apply
     python keydelta.py response.json target.csv --key SEG_ID --force-large
 
@@ -73,6 +74,8 @@ GEOM_COL = "@geometry"
 PLAIN_NUMBER = re.compile(r"[+-]?(0|[1-9][0-9]*)(\.[0-9]*)?([eE][+-]?[0-9]+)?\Z|"
                           r"[+-]?\.[0-9]+([eE][+-]?[0-9]+)?\Z")
 INTEGER_TEXT = re.compile(r"[+-]?[0-9]+\Z")
+# A GUID, in braces or not. Esri services and SQL Server write one GUID in different ways.
+GUID_TEXT = re.compile(r"(\{)?([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})(?(1)\})\Z")
 
 
 # The most decimal places a SQL Server decimal or numeric column can store (precision 38).
@@ -229,6 +232,35 @@ def differing_full(src_cells, tgt_cells, columns, tolerance, scales=None):
 def differing(src_cells, tgt_cells, columns, tolerance):
     """(changed columns, noisy). noisy: some cell differs as text but sits inside tolerance."""
     return differing_full(src_cells, tgt_cells, columns, tolerance)[:2]
+
+
+def one_guid(text):
+    """A GUID in lower case with no braces. Any other text is returned as it is."""
+    match = GUID_TEXT.match(text)
+    return match.group(2).lower() if match else text
+
+
+def match_guids(records):
+    """(records with every GUID in one spelling, {new key: the key as the file spells it})."""
+    spelled = {}
+    out = []
+    for where, key, cells in records:
+        same = tuple(one_guid(part) for part in key)
+        spelled.setdefault(same, key)
+        out.append((where, same, {col: one_guid(text) for col, text in cells.items()}))
+    return out, spelled
+
+
+def respell_keys(plan, source, target):
+    """Put each planned key back as its file spells it, so that a WHERE on a text column finds
+    the row: an insert as the source does, any other key as the target does."""
+    def back(key):
+        return list(target.get(tuple(key)) or source[tuple(key)])
+    for part in ("inserts", "deletes", "suppressed", "rounded"):
+        plan[part] = [back(key) for key in plan[part]]
+    for part in ("updates", "held"):
+        for item in plan[part]:
+            item["key"] = back(item["key"])
 
 
 def group_by_key(records):
@@ -392,6 +424,8 @@ def describe(plan, columns, keys, sample):
     if scales:
         lines.append("storage scale used, decimal places, half away from zero: %s" % ", ".join(
             "%s=%d" % (col, scales[col]) for col in sorted(scales)))
+    if plan.get("guids"):
+        lines.append("GUIDs compared without case or braces")
     lines += [
         "rows planned:",
         "  unchanged    %d" % plan["unchanged"],
@@ -467,6 +501,7 @@ def plan_document(plan, keys, columns, problems):
         "suppressed": plan["suppressed"],
         "scale": plan["scales"],
         "rounded": plan["rounded"],
+        "guids": plan.get("guids", False),
     }
 
 
@@ -641,7 +676,8 @@ def parse_scales(specs, keys, ignore):
     return scales
 
 
-def build_plan(src_path, tgt_path, keys, ignore, tolerance, min_rows, scales=None):
+def build_plan(src_path, tgt_path, keys, ignore, tolerance, min_rows, scales=None,
+               guids=False):
     """Read both snapshots and classify. Raises ValueError, InputRefused, OSError, csv.Error."""
     src_header, src_raw = load(src_path)
     tgt_header, tgt_raw = load(tgt_path)
@@ -655,7 +691,14 @@ def build_plan(src_path, tgt_path, keys, ignore, tolerance, min_rows, scales=Non
                          "columns are: %s" % (", ".join(absent), ", ".join(columns)))
     src = to_records(src_raw, keys, "source")
     tgt = to_records(tgt_raw, keys, "target")
-    return classify(src, tgt, columns, tolerance, scales), columns
+    if not guids:
+        return classify(src, tgt, columns, tolerance, scales), columns
+    src, src_spelled = match_guids(src)
+    tgt, tgt_spelled = match_guids(tgt)
+    plan = classify(src, tgt, columns, tolerance, scales)
+    respell_keys(plan, src_spelled, tgt_spelled)
+    plan["guids"] = True
+    return plan, columns
 
 
 # =============================================================================
@@ -684,6 +727,8 @@ def _parse(argv):
     ap.add_argument("--scale", action="append",
                     help="COLUMN=N: the column stores N decimal places, so two numbers that "
                          "are equal rounded to N places are no change. Repeatable.")
+    ap.add_argument("--guids", action="store_true",
+                    help="compare GUIDs without case or braces, in the key and in every column")
     ap.add_argument("--min-rows", dest="min_rows", type=int, default=DEFAULT_MIN_ROWS,
                     help="refuse a source with fewer rows (default %d)" % DEFAULT_MIN_ROWS)
     ap.add_argument("--max-change", dest="max_change", type=float, default=DEFAULT_MAX_CHANGE,
@@ -792,7 +837,8 @@ def _run(argv):
     try:
         plan, columns = build_plan(args.source, args.target, keys, ignore,
                                    args.tolerance, args.min_rows,
-                                   parse_scales(args.scale or [], keys, ignore))
+                                   parse_scales(args.scale or [], keys, ignore),
+                                   args.guids)
     except ValueError as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 64
@@ -1739,6 +1785,45 @@ def _self_test(tmp):
     check(code == 64 and "--key or --ignore" in se, "--scale on the key is exit 64")
     code, so, se = run_cli(scale_base + ["--scale", "LEN_FT=two"])
     check(code == 64 and "COLUMN=N" in se and so == "", "a bad --scale value is exit 64")
+
+    # ---- --guids
+    def guid(n):
+        return "%08x-1a2b-4c3d-8e4f-0123456789ab" % n
+
+    check([one_guid(t) for t in (guid(171), guid(171).upper(), "{%s}" % guid(171).upper(),
+                                 "{" + guid(171), guid(171) + "}", guid(171)[:-1], "ABC", "")]
+          == [guid(171)] * 3 + ["{" + guid(171), guid(171) + "}", guid(171)[:-1], "ABC", ""],
+          "a GUID reads the same in either case and in braces, and nothing else is touched")
+    guid_src = make("guid_s.csv", "GID,PARENT,NAME\n" + "".join(
+        "{%s},%s,Road %d\n" % (guid(i).upper(), guid(i + 500), i) for i in range(160, 180)))
+    guid_tgt = make("guid_t.csv", "GID,PARENT,NAME\n" + "".join(
+        "%s,{%s},Road %s\n" % (guid(i), guid(i + 500).upper(), "x" if i == 171 else i)
+        for i in range(161, 180)) + "%s,,Old\n" % guid(999).upper())
+    guid_run = [guid_src, guid_tgt, "--key", "GID", "--max-change", "1", "--max-delete", "1"]
+    code, so, se = run_cli(guid_run)
+    check(code == 1 and "insert       20\n  delete       20\n" in so,
+          "without --guids a service and a table that write one GUID two ways share no key")
+    guid_out = os.path.join(tmp, "guid_plan.json")
+    code, so, se = run_cli(guid_run + ["--guids", "--out", guid_out, "--apply"])
+    with open(guid_out, encoding="utf-8") as handle:
+        guid_doc = json.load(handle)
+    check(code == 0 and "GUIDs compared without case or braces\n" in so
+          and "unchanged    18\n  update       1\n  insert       1\n  delete       1\n" in so,
+          "--guids plans the one edit, the one new row and the one retired row  "
+          "<-- pinned defect")
+    check(guid_doc["inserts"] == [["{%s}" % guid(160).upper()]]
+          and guid_doc["deletes"] == [[guid(999).upper()]]
+          and guid_doc["updates"] == [{"key": [guid(171)], "columns": ["NAME"]}]
+          and guid_doc["guids"] is True and scale_doc["guids"] is False,
+          "each key in the plan is spelled as the file that the job must match spells it  "
+          "<-- pinned defect")
+    twice = make("guid_2.csv", "GID,PARENT,NAME\n{%s},,a\n%s,,b\n" % (guid(1).upper(), guid(1)))
+    once = make("guid_1.csv", "GID,PARENT,NAME\n%s,,a\n" % guid(1).upper())
+    code, so, se = run_cli([once, twice, "--key", "GID", "--guids", "--max-change", "1"])
+    check("held back    1 (duplicate key" in so and "  {%s}  source" % guid(1).upper() in so,
+          "one GUID on two rows in two spellings is a duplicate key and is held back  "
+          "<-- pinned defect")
+
     feat_rows = [{"attributes": {"SEG_ID": "S%02d" % i, "NAME": "Road %02d" % i,
                                  "LEN_FT": float(100 + i) + 0.50000000000001, "EDITED_ON": 1}}
                  for i in range(1, 41)]

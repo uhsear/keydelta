@@ -97,10 +97,10 @@ PASS  and raises() accepts the exception it is looking for
 PASS  the footer reports failures by count and by name, and exits 1  <-- pinned defect
 PASS  importing the module prints nothing and exposes the core
 --------------------------------------------------------------------
-275 assertions, 0 failed
+280 assertions, 0 failed
 ```
 
-The full run prints all 275 assertions. This block is a selection of its lines in run order, and each `...` line marks where lines of the run are left out.
+The full run prints all 280 assertions. This block is a selection of its lines in run order, and each `...` line marks where lines of the run are left out.
 
 ## What already exists
 
@@ -136,11 +136,10 @@ one, a set of buttons, so the name is not taken by another tool for this.
 Python 3.9 or newer and nothing else. No `arcpy`, no third-party package, no network, no
 database. Each snapshot is a CSV, or a saved feature set (`.json`) from a layer query.
 
-The self-test prints the same 275 assertions on Windows (Python 3.13.2 and 3.9.25) and on
-Ubuntu (Python 3.12.3 and 3.9.25). Windows `py -3.9` finds no interpreter on my machine, so I ran 3.9.25 from a `uv` install
-(`uv python install 3.9`). The four outputs are identical line for line once the Windows
-carriage returns are removed (the same MD5 of the output on all four).
-`coverage run --branch keydelta.py --self-test` reports 100 percent of 1068 statements and 216
+The self-test prints the same 280 assertions on Windows (Python 3.13.17 and 3.9.25) and on
+Linux (Python 3.12.16 and 3.9.25). Windows `py -3.9` finds no interpreter on my machine, so I ran 3.9.25 from a `uv` install
+(`uv python install 3.9`).
+`coverage run --branch keydelta.py --self-test` reports 100 percent of 1116 statements and 228
 branches.
 
 ```
@@ -158,6 +157,7 @@ python keydelta.py source.csv target.csv --key SEG_ID
 python keydelta.py source.csv target.csv --key CITY --key SEG_NO --ignore EDITED_ON
 python keydelta.py source.csv target.csv --key SEG_ID --tolerance 0.01
 python keydelta.py source.csv target.csv --key SEG_ID --scale LEN_FT=2
+python keydelta.py source.csv target.csv --key GLOBALID --guids
 python keydelta.py source.csv target.csv --key SEG_ID --out plan.json --apply
 python keydelta.py response.json target.csv --key SEG_ID
 ```
@@ -170,6 +170,7 @@ python keydelta.py response.json target.csv --key SEG_ID
 | `--ignore` | none | A column to leave out of the comparison, such as an edit timestamp. Repeatable. |
 | `--tolerance` | `0` | Two numbers within this are equal. At `0` the comparison is exact text. |
 | `--scale` | none | `COLUMN=N`: the column stores N decimal places (0 to 38). Two numbers that round to the same value at N places are no change. It replaces `--tolerance` for that column. Repeatable, one per column. |
+| `--guids` | off | Compare GUIDs without case or braces, in the key and in every compared column. |
 | `--min-rows` | `1` | Refuse a source with fewer rows than this. |
 | `--max-change` | `0.10` | Refuse more inserts, updates and deletes than this fraction of the target. It also caps the rows under held-back keys, as a fraction of the rows read from both files. |
 | `--max-delete` | `0.02` | Refuse more deletes than this fraction of the target. |
@@ -184,6 +185,14 @@ Every flag must be spelled in full. The parser sets `allow_abbrev=False`, so `--
 with exit 64 instead of being read as `--apply`, and `--tol` is refused instead of being read as
 `--tolerance`. The self-test pins twelve prefixes, and one run through `main` that confirms
 `--ap` writes no file.
+
+**GUIDs.** One GUID can be written `{0000AB12-...}` by a database export and `0000ab12-...` by a
+service. Without `--guids` those are two keys, and the plan is a delete and an insert for every
+row. With it, a cell that is a whole GUID is compared in lower case without its braces. All other
+text, and a GUID with one brace or no hyphens, is still compared as written. The plan keeps each
+key as a file spells it, so that a `WHERE` on a text column finds the row: an insert as the source
+spells it, every other key as the target does. Two rows that hold one GUID in two spellings share
+a key, so they are held back.
 
 **Geometry.** A saved feature set that carries a `geometry` for any feature gets one extra
 compared column, `@geometry`, holding the shape as JSON. A moved shape with the same attributes
@@ -506,7 +515,7 @@ scheduled job that reads only the exit code does not take the held rows for in s
   write` means nothing for a job to apply.
 - It plans and never applies. The plan file is for a person or a separate, reviewed job to carry
   out. There is no `--fix`, no SQL, no connection to a geodatabase and no edit session.
-- Keys are compared verbatim. Case, leading zeros, padding and punctuation are not normalised, and
+- Keys are compared verbatim, apart from GUIDs under `--guids`. Case, leading zeros, padding and punctuation are not normalised, and
   the spaces inside a key count. Only a key with a blank part is refused. If the two sides
   spell the key differently, the no-shared-key rail catches the whole-table case, and a partial
   mismatch shows up as inserts and deletes.
@@ -723,8 +732,8 @@ scheduled job that reads only the exit code does not take the held rows for in s
   but a report pasted into a spreadsheet may read such a key as a formula.
 - The plan file is written in place with exclusive creation, not through a temporary file. A
   failed write can leave a partial file, and the exit code is 2.
-- No line is unreachable offline: coverage is 100 percent of lines and branches (1068 statements,
-  216 branches). The tool opens no
+- No line is unreachable offline: coverage is 100 percent of lines and branches (1116 statements,
+  228 branches). The tool opens no
   socket and imports no network module, so it has no network path to stub and no credential in it
   to leak. The self-test asserts that its own source imports none of 13 named network modules:
   `socket`, `urllib`, `http`, `ssl`, `requests`, `ftplib`, `smtplib`, `asyncio`, `xmlrpc`,
@@ -743,7 +752,7 @@ scheduled job that reads only the exit code does not take the held rows for in s
   no assertion covers this.
 - A key from untrusted data can hold escape characters that move the cursor or recolour the
   console. Read the plan file, not the console, when the keys are not yours.
-- The self-test count is 275 on Windows 3.13.2 and 3.9.25 and on Ubuntu 3.12.3 and 3.9.25.
+- The self-test count is 280 on Windows 3.13.17 and 3.9.25 and on Linux 3.12.16 and 3.9.25.
 - Build note only, not reproducible: no mutation harness ships. A one-off sweep of 519 mutants
   left 4 alive, all of them the `if __name__ == "__main__"` guard and `return _run(argv)`. It
   was measured before `--scale` existed and before the JSON text fix, so that code has 100 percent
